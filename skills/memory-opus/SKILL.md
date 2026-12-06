@@ -26,6 +26,14 @@ Registre ou edite notas a pedido. Preserve `id` e `created`, atualize `updated` 
 uma nota por conceito. Sem destino escolhido, grave em `00-Inbox` com status `inbox`.
 Use `brain.py record` para prévia e gravação de novas notas.
 
+Decisões duráveis levam validade no frontmatter: `source` (de onde veio), `evidence` (o que
+confirma), `verified` (data em que a evidência foi conferida) e `review_when` (a mudança que
+obriga a rever). Grave com `--source`, `--evidence` e `--review-when`. Registre só o que uma
+sessão futura não descobriria pelo código ou pelo Git. Antes de agir com base numa decisão,
+compare `review_when` com o estado atual. Se a condição ocorreu ou a fonte foi contrariada,
+confira de novo e atualize `verified`, ou marque a nota como arquivada e aponte a substituta.
+Nunca invente datas ou evidências.
+
 ## Conversas e Continuar em
 
 Leia [Memória de chats](references/conversas.md) para habilitar captura, buscar um chat, registrar

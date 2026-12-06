@@ -9,6 +9,10 @@ O second brain é uma pasta global, a mesma para todos os projetos:
   brain.py find    TERMOS... [--route PASTA] [--limit 5] [--json]
   brain.py record  --title T [--folder PASTA]
                    [--type decisao|nota|estudo|ideia|meeting] [--area A] [--write]
+                   [--source FONTE] [--evidence EVIDÊNCIA] [--review-when CONDIÇÃO]
+
+Decisões carregam validade: source, evidence, verified (data em que a evidência foi conferida)
+e review_when (o que obriga a rever). Sem fonte nem evidência, verified fica vazio.
 
 `--brain CAMINHO` (ou a variável CODING_OPUS_BRAIN) troca o local padrão em qualquer comando.
 """
@@ -190,7 +194,10 @@ def rules_block(folders):
 def template(kind: str, section: str) -> str:
     lines = ["---", 'id: "{{date:YYYYMMDD}}-{{time:HHmm}}"', 'title: "{{title}}"', 'area: ""',
              f"type: {kind}", "tags: []", "status: " + ("inbox" if kind == "nota" else "ativo"),
-             'created: "{{date:YYYY-MM-DD}}"', 'updated: "{{date:YYYY-MM-DD}}"', "---", "",
+             'created: "{{date:YYYY-MM-DD}}"', 'updated: "{{date:YYYY-MM-DD}}"']
+    if kind == "decisao":
+        lines += ['source: ""', 'evidence: ""', 'verified: ""', 'review_when: ""']
+    lines += ["---", "",
              "# {{title}}", "", f"## {section}", ""]
     if kind == "decisao":
         lines += ["## Motivo", "", "## Consequências", ""]
@@ -289,13 +296,17 @@ def find(args: argparse.Namespace) -> int:
     hits.sort(key=lambda h: (fold(h[2].get("status", "")) == "arquivado", -h[0]))
     rows = [{"path": p.relative_to(brain).as_posix(), "title": m.get("title") or p.stem, "type": m.get("type"),
              "area": m.get("area"), "status": m.get("status"), "updated": m.get("updated"), "tags": m.get("tags"),
-             "match": where_, "score": s} for s, p, m, where_ in hits[: args.limit]]
+             "match": where_, "score": s,
+             **{k: m.get(k) for k in ("verified", "review_when") if m.get(k)}}
+            for s, p, m, where_ in hits[: args.limit]]
     if args.json:
         print(json.dumps({"secondBrain": str(brain), "total": len(hits), "notes": rows}, ensure_ascii=False, indent=2))
     else:
         print(f"Second brain: {brain}  ({len(hits)} nota(s); mostrando {len(rows)})")
         for row in rows:
             extra = " · ".join(str(row[k]) for k in ("type", "status", "updated") if row[k])
+            if row["type"] == "decisao":
+                extra += " · " + (f"verificada {row['verified']}" if row.get("verified") else "sem verificação")
             print(f"- {row['path']} — {row['title']}" + (f"  [{extra}]" if extra else "") + f"  ({row['match']})")
     return 0
 
@@ -332,6 +343,14 @@ def record_note(args: argparse.Namespace):
              f"type: {args.type}", "tags: [" + ", ".join(dict.fromkeys(["memory-opus", *args.tag])) + "]",
              "status: " + ("inbox" if Path(args.folder).parts[:1] == ("00-Inbox",) else "ativo"),
              f"created: {q(now.strftime('%Y-%m-%d'))}", f"updated: {q(now.strftime('%Y-%m-%d'))}"]
+    source, evidence, review_when = (str(getattr(args, name, None) or "").strip()
+                                     for name in ("source", "evidence", "review_when"))
+    if args.type == "decisao":
+        lines += [f"source: {q(source)}", f"evidence: {q(evidence)}",
+                  f"verified: {q(now.strftime('%Y-%m-%d') if source or evidence else '')}",
+                  f"review_when: {q(review_when)}"]
+    elif source or evidence or review_when:
+        raise BrainError("--source, --evidence e --review-when valem só para --type decisao")
     lines += ["---", "", f"# {args.title}", "", "## " + ("Decisão" if args.type == "decisao" else "Conteúdo"), "",
               args.summary or "_Resumo do lead: o que foi decidido ou entregue e por quê._", ""]
     if args.type == "decisao":
@@ -393,6 +412,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--summary")
     p.add_argument("--tag", action="append", default=[])
     p.add_argument("--related", action="append", default=[])
+    p.add_argument("--source", help="decisão: de onde veio (arquivo, commit, conversa, documentação)")
+    p.add_argument("--evidence", help="decisão: o que confirma, como teste, saída ou trecho")
+    p.add_argument("--review-when", help="decisão: mudança que obriga a rever")
     p.add_argument("--write", action="store_true")
 
     args = parser.parse_args(argv)

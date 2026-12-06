@@ -139,7 +139,10 @@ def recall_scope(path):
         folder = Path(path).expanduser().resolve()
         fallback = ("folder", project_key(str(folder))) if folder.is_dir() else fallback
         for root in (folder, *folder.parents):
-            if (root / ".git").exists():
+            git_dir = root / ".git"
+            if git_dir.is_dir() and not (git_dir / "commondir").exists():
+                return ("git", project_key(str(git_dir.resolve())))
+            if git_dir.exists():
                 result = subprocess.run(
                     ["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
