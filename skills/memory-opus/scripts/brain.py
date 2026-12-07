@@ -10,6 +10,8 @@ O second brain é uma pasta global, a mesma para todos os projetos:
   brain.py record  --title T [--folder PASTA]
                    [--type decisao|nota|estudo|ideia|meeting] [--area A] [--write]
                    [--source FONTE] [--evidence EVIDÊNCIA] [--review-when CONDIÇÃO]
+  brain.py profile show|set [--text T | --file F]  perfil de trabalho injetado em toda sessão
+  brain.py audit   [--project PASTA] [--stale-days 90] [--json]
 
 Decisões carregam validade: source, evidence, verified (data em que a evidência foi conferida)
 e review_when (o que obriga a rever). Sem fonte nem evidência, verified fica vazio.
@@ -378,6 +380,180 @@ def record(args: argparse.Namespace) -> int:
     return 0
 
 
+# -------------------------------------------------------------- profile
+
+PROFILE_LIMIT = 800
+
+
+def profile_path(brain: Path) -> Path:
+    return brain / "memory" / "perfil.md"
+
+
+def read_profile(brain: Path) -> str:
+    """Body of the cross-project work profile, or "" when absent or archived."""
+    path = profile_path(brain)
+    if path.is_symlink() or not path.is_file():
+        return ""
+    try:
+        meta, body = split_frontmatter(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return ""
+    if fold(meta.get("status", "")) == "arquivado":
+        return ""
+    body = re.sub(r"^#[^\n]*\n", "", body.strip(), count=1).strip()
+    return body
+
+
+def profile(args: argparse.Namespace) -> int:
+    brain = existing_brain(args)
+    path = profile_path(brain)
+    if args.action == "show":
+        body = read_profile(brain)
+        print(json.dumps({"path": str(path), "exists": path.is_file(), "chars": len(body),
+                          "limit": PROFILE_LIMIT, "profile": body}, ensure_ascii=False, indent=2))
+        return 0
+    if args.file:
+        text = Path(args.file).read_text(encoding="utf-8-sig")
+    elif args.text is not None:
+        text = args.text
+    else:
+        raise BrainError("forneça --text ou --file")
+    text = text.strip()
+    if not text:
+        raise BrainError("o perfil não pode ficar vazio; use status arquivado para desligar")
+    if path.is_symlink() or path.parent.is_symlink():
+        raise BrainError(f"perfil recusa link: {path}")
+    now = dt.datetime.now()
+    meta: Dict[str, object] = {}
+    if path.is_file():
+        meta, _ = split_frontmatter(path.read_text(encoding="utf-8"))
+    q = lambda v: json.dumps(v, ensure_ascii=False)
+    lines = ["---", f"id: {q(str(meta.get('id') or new_id(brain, now)))}", 'title: "Perfil de trabalho"',
+             'area: "memory"', "type: nota", "tags: [memory-opus, perfil]", "status: ativo",
+             f"created: {q(str(meta.get('created') or now.strftime('%Y-%m-%d')))}",
+             f"updated: {q(now.strftime('%Y-%m-%d'))}", "---", "", "# Perfil de trabalho", "", text, ""]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_lf(path, "\n".join(lines))
+    report = {"path": str(path), "chars": len(text), "limit": PROFILE_LIMIT}
+    if len(text) > PROFILE_LIMIT:
+        report["aviso"] = f"o início de sessão injeta só os primeiros {PROFILE_LIMIT} caracteres"
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+# ---------------------------------------------------------------- audit
+
+AUDIT_LABELS = {"sem_verificacao": "sem verificação", "verificacao_antiga": "verificação antiga",
+                "possivel_conflito": "possível conflito"}
+TITLE_STOPWORDS = {"a", "o", "as", "os", "de", "da", "do", "das", "dos", "e", "em", "no", "na", "para",
+                   "por", "com", "sem", "um", "uma", "decisao", "the", "of", "to", "and", "for"}
+
+
+def read_meta(path: Path, size: int = 8192) -> Dict[str, object]:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            head = handle.read(size)
+    except OSError:
+        return {}
+    return split_frontmatter(head)[0]
+
+
+def title_words(title: object) -> set:
+    return {word for word in re.findall(r"[a-z0-9]+", fold(title)) if word not in TITLE_STOPWORDS and len(word) > 1}
+
+
+def as_list(value: object) -> List[str]:
+    if isinstance(value, list):
+        return [str(item) for item in value if str(item).strip()]
+    return [str(value)] if value not in (None, "") else []
+
+
+def project_names(project: str) -> List[str]:
+    """The folder name and, inside a Git checkout, the repository folder name."""
+    names = []
+    try:
+        folder = Path(project).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return names
+    names.append(folder.name)
+    for root in (folder, *folder.parents):
+        if (root / ".git").exists():
+            names.append(root.name)
+            break
+    return [fold(name) for name in dict.fromkeys(names) if len(name) > 2]
+
+
+def audit_decisions(brain: Path, stale_days: int = 90, project: Optional[str] = None,
+                    today: Optional[dt.date] = None) -> List[Dict[str, object]]:
+    """Active decisions that need review: never verified, verified long ago, or possibly duplicated."""
+    today = today or dt.date.today()
+    decisions = []
+    for path in iter_notes(brain):
+        meta = read_meta(path)
+        if fold(meta.get("type", "")) != "decisao" or fold(meta.get("status", "")) == "arquivado":
+            continue
+        decisions.append((path, meta))
+    names = project_names(project) if project else []
+
+    def related(path: Path, meta: Dict[str, object]) -> bool:
+        if not names:
+            return True
+        text = fold(" ".join([path.stem.replace("-", " "), *[" ".join(as_list(meta.get(key))) for key in
+                                                             ("title", "aliases", "tags", "area", "source")]]))
+        return any(name in text or name.replace("-", " ") in text for name in names)
+
+    findings = []
+    for path, meta in decisions:
+        if not related(path, meta):
+            continue
+        row = {"path": path.relative_to(brain).as_posix(), "title": meta.get("title") or path.stem,
+               "verified": meta.get("verified") or "", "review_when": meta.get("review_when") or ""}
+        verified = str(meta.get("verified") or "").strip()
+        if not verified:
+            findings.append({**row, "issue": "sem_verificacao"})
+        else:
+            try:
+                age = (today - dt.date.fromisoformat(verified[:10])).days
+            except ValueError:
+                findings.append({**row, "issue": "sem_verificacao", "detail": f"data inválida: {verified}"})
+            else:
+                if age > stale_days:
+                    findings.append({**row, "issue": "verificacao_antiga", "detail": f"{age} dias"})
+    for index, (path, meta) in enumerate(decisions):
+        words = title_words(meta.get("title") or path.stem)
+        labels = {fold(tag) for tag in as_list(meta.get("tags")) if fold(tag) != "memory-opus"} | (
+            {fold(meta["area"])} if meta.get("area") else set())
+        for other, other_meta in decisions[index + 1:]:
+            if not (related(path, meta) or related(other, other_meta)):
+                continue
+            other_words = title_words(other_meta.get("title") or other.stem)
+            other_labels = {fold(tag) for tag in as_list(other_meta.get("tags")) if fold(tag) != "memory-opus"} | (
+                {fold(other_meta["area"])} if other_meta.get("area") else set())
+            same_title = words and words == other_words
+            overlap = len(words & other_words) / max(1, len(words | other_words))
+            if same_title or (overlap >= 0.6 and len(words & other_words) >= 2 and labels & other_labels):
+                findings.append({"path": path.relative_to(brain).as_posix(), "title": meta.get("title") or path.stem,
+                                 "issue": "possivel_conflito", "detail": other.relative_to(brain).as_posix()})
+    return findings
+
+
+def audit(args: argparse.Namespace) -> int:
+    brain = existing_brain(args)
+    findings = audit_decisions(brain, args.stale_days, args.project)
+    if args.json:
+        print(json.dumps({"secondBrain": str(brain), "total": len(findings), "findings": findings},
+                         ensure_ascii=False, indent=2))
+        return 0
+    if not findings:
+        print("Nenhuma decisão ativa precisa de revisão.")
+        return 0
+    print(f"{len(findings)} decisão(ões) para revisar:")
+    for item in findings:
+        detail = f" ({item['detail']})" if item.get("detail") else ""
+        print(f"- {item['path']} — {item['title']}: {AUDIT_LABELS[item['issue']]}{detail}")
+    return 0
+
+
 # ----------------------------------------------------------------- main
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -417,11 +593,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--review-when", help="decisão: mudança que obriga a rever")
     p.add_argument("--write", action="store_true")
 
+    p = sub.add_parser("profile", parents=[common], help="perfil de trabalho levado a todos os projetos")
+    p.add_argument("action", choices=["show", "set"])
+    p.add_argument("--text")
+    p.add_argument("--file")
+
+    p = sub.add_parser("audit", parents=[common], help="decisões ativas que precisam de revisão")
+    p.add_argument("--project", help="só decisões que citam esta pasta ou repositório")
+    p.add_argument("--stale-days", type=int, default=90)
+    p.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     try:
         if args.command == "find" and args.limit < 1:
             raise BrainError("--limit deve ser >= 1")
-        return {"where": where, "install": install, "find": find, "record": record}[args.command](args)
+        if args.command == "audit" and args.stale_days < 1:
+            raise BrainError("--stale-days deve ser >= 1")
+        return {"where": where, "install": install, "find": find, "record": record,
+                "profile": profile, "audit": audit}[args.command](args)
     except BrainError as error:
         print(f"erro: {error}", file=sys.stderr)
         return 2

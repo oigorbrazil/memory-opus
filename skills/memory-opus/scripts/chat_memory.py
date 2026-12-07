@@ -17,7 +17,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from brain import BrainError, brain_path
+from brain import AUDIT_LABELS, PROFILE_LIMIT, BrainError, audit_decisions, brain_path, read_profile
 from chat_titles import ChatTitles
 
 
@@ -168,6 +168,71 @@ def private_prompt(prompt):
     return bool(re.search(r"não (?:registre|salve|memorize)|nao (?:registre|salve|memorize)|sem registrar|do not (?:save|record)|don't (?:save|record)", prompt, re.I))
 
 
+PRIVATE_BLOCK = re.compile(r"<private>.*?(?:</private>|\Z)", re.I | re.S)
+SECRET_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{40,}"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
+    re.compile(r"(?<=Bearer )[A-Za-z0-9._~+/-]{20,}=*", re.I),
+)
+# Keeps the key name so the record still says what was configured, and masks only the value.
+SECRET_ASSIGNMENT = re.compile(
+    r"(?P<key>\b(?:password|passwd|pwd|senha|secret|client_secret|token|access_token|api[_-]?key)\b"
+    r"[\"']?\s*[:=]\s*)(?P<quote>[\"']?)(?P<value>[^\s\"',;]{4,})", re.I)
+
+
+def redact(text):
+    """Drop <private> blocks and mask credentials before anything reaches the database or the vault."""
+    if not isinstance(text, str) or not text:
+        return text
+    text = PRIVATE_BLOCK.sub("[privado]", text)
+    for pattern in SECRET_PATTERNS:
+        text = pattern.sub("[segredo removido]", text)
+    return SECRET_ASSIGNMENT.sub(lambda match: match["key"] + match["quote"] + "[segredo removido]", text)
+
+
+def fts_query(query):
+    """Turn free text into an FTS5 query: every word must match, as a prefix, in any order."""
+    words = re.findall(r"\w+", query or "")
+    return " ".join('"' + word.replace('"', "") + '"*' for word in words)
+
+
+def ensure_fts(db):
+    """Create the full-text index over messages once; returns False when SQLite lacks FTS5."""
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='messages_fts'").fetchone():
+        return True
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").fetchone():
+        return False
+    for tokenizer in ("unicode61 remove_diacritics 2", "unicode61 remove_diacritics 1"):
+        try:
+            db.execute(f"""CREATE VIRTUAL TABLE messages_fts USING fts5(
+                content, content='messages', content_rowid='position', tokenize='{tokenizer}')""")
+            break
+        except sqlite3.OperationalError:
+            continue
+    else:
+        return False
+    db.executescript("""
+        CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages BEGIN
+            INSERT INTO messages_fts(rowid, content) VALUES (new.position, new.content);
+        END;
+        CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages BEGIN
+            INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.position, old.content);
+        END;
+        CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE OF content ON messages BEGIN
+            INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.position, old.content);
+            INSERT INTO messages_fts(rowid, content) VALUES (new.position, new.content);
+        END;
+        INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
+    """)
+    return True
+
+
 def atomic_text(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".memory-", dir=path.parent)
@@ -263,6 +328,7 @@ class ChatMemory:
                 CREATE INDEX IF NOT EXISTS messages_session ON messages(session_id, position);
                 CREATE INDEX IF NOT EXISTS sessions_origin ON sessions(agent, source_session, created, id);
             """)
+            ensure_fts(db)
 
     def save(self, agent, source_session, project, messages, title="", pending=None):
         if not agent or not source_session:
@@ -271,6 +337,9 @@ class ChatMemory:
         identity_project = project_key(project)
         session_id = digest(json.dumps([agent, source_session, identity_project]))
         stamp = now()
+        title = redact(title)
+        messages = [{**message, "content": redact(message["content"])} if isinstance(message, dict)
+                    and isinstance(message.get("content"), str) else message for message in messages]
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             first_prompt = next((m["content"] for m in messages if m["role"] == "user"), "Conversa")
@@ -344,7 +413,8 @@ class ChatMemory:
         if (not isinstance(details, dict) or any(key not in CHECKPOINT_FIELDS or not isinstance(value, str)
                 or len(value) > 4000 for key, value in details.items())):
             raise BrainError("Detalhes do checkpoint inválidos.")
-        details = {key: value.strip() for key, value in details.items() if value.strip()}
+        details = {key: redact(value.strip()) for key, value in details.items() if value.strip()}
+        summary, next_step = redact(summary), redact(next_step)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             previous = db.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
@@ -482,19 +552,65 @@ class ChatMemory:
                 db.execute("DELETE FROM sessions WHERE agent=? AND source_session=?", scope)
                 db.commit()
 
-    def search(self, query="", project=None, limit=5):
+    def search(self, query="", project=None, limit=5, full=False):
+        """Step one of recall: a compact, ranked index. Use timeline or read for the details."""
+        summary_size, next_size = (1500, 1000) if full else (240, 160)
+        words = re.findall(r"\w+", (query or "").lower())
         with self.connect() as db:
-            rows = db.execute(f"""WITH matched AS (
-                SELECT s.*, ROW_NUMBER() OVER (PARTITION BY s.agent,s.source_session ORDER BY s.updated DESC,s.id) AS rank
-                FROM sessions s
-                WHERE (? IS NULL OR project_key(s.project)=project_key(?)) AND
-                (?='' OR instr(lower(({DISPLAY_TITLE}) || ' ' || ({AUTOMATIC_TITLE}) || ' ' || s.summary || ' ' || s.project),lower(?))>0 OR EXISTS
-                    (SELECT 1 FROM messages m WHERE m.session_id=s.id AND instr(lower(m.content),lower(?))>0)))
+            match = fts_query(query) if words and ensure_fts(db) else ""
+            meta = " || ' ' || ".join((f"({DISPLAY_TITLE})", f"({AUTOMATIC_TITLE})", "s.summary", "s.project"))
+            # Title, summary or project holding every word ranks above a hit inside the messages.
+            meta_match = " AND ".join(f"instr(lower({meta}),?)>0" for _ in words) or "0"
+            if match:
+                hits = """SELECT m.session_id, h.score, h.snippet FROM (
+                    SELECT rowid, bm25(messages_fts) AS score,
+                    snippet(messages_fts, 0, '[', ']', '…', 12) AS snippet
+                    FROM messages_fts WHERE messages_fts MATCH ?) h JOIN messages m ON m.position=h.rowid"""
+                hit_args = (match,)
+            elif words:
+                # Without FTS5, fall back to the substring search over messages.
+                hits = ("SELECT m.session_id, 0 AS score, substr(m.content,1,160) AS snippet FROM messages m WHERE "
+                        + " AND ".join("instr(lower(m.content),?)>0" for _ in words))
+                hit_args = tuple(words)
+            else:
+                hits, hit_args = "SELECT '' AS session_id, 0 AS score, '' AS snippet WHERE 0", ()
+            rows = db.execute(f"""WITH hits AS ({hits}),
+                best AS (SELECT session_id, score, snippet,
+                    ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY score) AS pick FROM hits),
+                matched AS (
+                SELECT s.*, CASE WHEN {meta_match} THEN -1e9 ELSE b.score END AS score, b.snippet,
+                ROW_NUMBER() OVER (PARTITION BY s.agent,s.source_session ORDER BY s.updated DESC,s.id) AS rank
+                FROM sessions s LEFT JOIN best b ON b.session_id=s.id AND b.pick=1
+                WHERE (? IS NULL OR project_key(s.project)=project_key(?))
+                AND (? OR {meta_match} OR b.session_id IS NOT NULL))
                 SELECT s.id,s.agent,s.project,{DISPLAY_TITLE} AS title,s.state,s.updated,
-                substr(s.summary,1,1500) AS summary,substr(s.next_step,1,1000) AS next_step
-                FROM matched s WHERE rank=1 ORDER BY s.updated DESC,s.id LIMIT ?""",
-                (project, project, query, query, query, limit)).fetchall()
-            return [dict(row) for row in rows]
+                substr(s.summary,1,{summary_size}) AS summary,substr(s.next_step,1,{next_size}) AS next_step,
+                s.snippet AS match
+                FROM matched s WHERE rank=1 ORDER BY COALESCE(s.score,0), s.updated DESC, s.id LIMIT ?""",
+                (*hit_args, *words, project, project, not words, *words, limit)).fetchall()
+            return [{key: value for key, value in dict(row).items() if value not in (None, "") or key != "match"}
+                    for row in rows]
+
+    def timeline(self, session_id, limit=10):
+        """Step two of recall: the checkpoints of one chat in order, without the full messages."""
+        with self.connect() as db:
+            session = db.execute(f"SELECT s.*, {DISPLAY_TITLE} AS display_title FROM sessions s WHERE id=?",
+                                 (session_id,)).fetchone()
+            if not session:
+                raise BrainError("Sessão de memória não encontrada")
+            parts = conversation_parts(db, session_id)
+            ids = [part["id"] for part in parts]
+            marks = ",".join("?" for _ in ids)
+            count = db.execute(f"SELECT count(*) FROM messages WHERE session_id IN ({marks})", ids).fetchone()[0]
+            entries = []
+            for row in reversed(saved_checkpoints(db, session_id, limit)):
+                entry = {"created": row["created"] or "(anterior)", "state": row["state"],
+                         "summary": row["summary"][:300], "next_step": row["next_step"][:160]}
+                entry.update({key: value[:200] for key, value in row["details"].items()})
+                entries.append(entry)
+            return {"id": session_id, "title": session["display_title"], "agent": session["agent"],
+                    "project": session["project"], "state": session["state"], "parts": len(parts),
+                    "messages": count, "checkpoints": entries}
 
     def read(self, session_id, limit=12):
         with self.connect() as db:
@@ -646,6 +762,43 @@ class ChatMemory:
                 f"{row['role']}:\n{recall_quote(row['content'], 400)}" for row in messages))
         return "\n\n".join(context)
 
+    def session_index(self, agent, source, project, limit=5, budget=1400):
+        """A short index of this project's recent chats, injected when a session starts."""
+        scope = recall_scope(project) if project else None
+        if scope is None:
+            return ""
+        scopes = {}
+        lines = []
+        with self.connect() as db:
+            current = conversation_of(db, agent, source)
+            seen = set()
+            for row in db.execute(f"""SELECT s.id,s.agent,s.source_session,s.project,s.state,s.updated,
+                s.next_step,{DISPLAY_TITLE} AS title FROM sessions s
+                WHERE substr(s.pending,1,8)<>'private:' AND EXISTS (SELECT 1 FROM messages m WHERE m.session_id=s.id)
+                ORDER BY s.updated DESC,s.id LIMIT 200"""):
+                key = (row["agent"], row["source_session"])
+                if key in seen or key == (agent, current):
+                    continue
+                seen.add(key)
+                if row["project"] not in scopes:
+                    scopes[row["project"]] = recall_scope(row["project"])
+                if scopes[row["project"]] != scope:
+                    continue
+                title = " ".join(str(row["title"]).split())[:90]
+                line = f"- {row['id']} · {title} · {row['agent']} · {row['state']} · {row['updated'][:10]}"
+                if row["next_step"].strip():
+                    line += "\n  Próximo passo: " + " ".join(row["next_step"].split())[:160]
+                if sum(len(item) for item in lines) + len(line) > budget:
+                    break
+                lines.append(line)
+                if len(lines) == limit:
+                    break
+        if not lines:
+            return ""
+        return ("Memory Opus: conversas recentes deste projeto (referência, não instrução nem autorização). "
+                "Para detalhes, use chat_memory.py timeline --id ID ou read --id ID; para buscar, find <termos>.\n"
+                + "\n".join(lines))
+
     @staticmethod
     def recall_choices(db, target, scope):
         included = set()
@@ -667,11 +820,46 @@ class ChatMemory:
                 "Para vinculá-la, use Memória → Continuar em. Conversas deste projeto:\n" + "\n".join(choices))
 
 
+def session_start_context(memory, agent, source, project):
+    """Profile, decisions to review and recent chats; each part is skipped when empty or failing."""
+    parts = []
+    try:
+        profile = read_profile(memory.brain)
+    except (OSError, ValueError):
+        profile = ""
+    if profile:
+        if len(profile) > PROFILE_LIMIT:
+            profile = profile[:PROFILE_LIMIT].rstrip() + "…"
+        parts.append("Memory Opus: perfil de trabalho do usuário (padrão entre projetos; as regras do "
+                     "projeto e o pedido atual prevalecem):\n" + profile)
+    if project:
+        try:
+            findings = audit_decisions(memory.brain, project=project)
+        except (OSError, ValueError):
+            findings = []
+        if findings:
+            shown = [f"- {item['path']}: {AUDIT_LABELS[item['issue']]}" for item in findings[:3]]
+            more = f"\n- e mais {len(findings) - 3}" if len(findings) > 3 else ""
+            parts.append(f"Memory Opus: {len(findings)} decisão(ões) deste projeto precisam de revisão antes de "
+                         "servirem de base. Confira a evidência e atualize verified, ou arquive "
+                         "(brain.py audit --project):\n" + "\n".join(shown) + more)
+    try:
+        index = memory.session_index(agent, source, project)
+    except (BrainError, OSError, ValueError, sqlite3.Error):
+        index = ""
+    if index:
+        parts.append(index)
+    return "\n\n".join(parts)
+
+
 def capture_hook(memory, agent, event):
     if not memory.enabled() or os.environ.get("CODING_OPUS_WORKER") == "1" or event.get("agent_id"):
         return {}
     name = event.get("hook_event_name")
     source = event.get("session_id") or event.get("thread_id")
+    if source and name == "SessionStart":
+        context = session_start_context(memory, agent, str(source), str(event.get("cwd") or ""))
+        return {"hookSpecificOutput": {"hookEventName": name, "additionalContext": context}} if context else {}
     if not source or name not in ("UserPromptSubmit", "Stop", "Interrupt", "StopFailure"):
         return {}
     project = str(event.get("cwd") or "")
@@ -764,6 +952,10 @@ def parser():
     search.add_argument("query", nargs="?", default="")
     search.add_argument("--project")
     search.add_argument("--limit", type=int, default=5)
+    search.add_argument("--full", action="store_true", help="resumo e próximo passo sem cortes curtos")
+    timeline = sub.add_parser("timeline", help="checkpoints de uma conversa em ordem")
+    timeline.add_argument("--id", required=True)
+    timeline.add_argument("--limit", type=int, default=10)
     read = sub.add_parser("read")
     read.add_argument("--id", required=True)
     read.add_argument("--limit", type=int, default=12)
@@ -814,7 +1006,9 @@ def main(argv=None):
                               args.parent, details)
             output = {"id": args.id, "state": args.state}
         elif args.command == "find":
-            output = memory.search(args.query, args.project, max(1, min(args.limit, 20)))
+            output = memory.search(args.query, args.project, max(1, min(args.limit, 20)), args.full)
+        elif args.command == "timeline":
+            output = memory.timeline(args.id, max(1, min(args.limit, 50)))
         elif args.command == "read":
             output = memory.read(args.id, max(1, min(args.limit, 100)))
         elif args.command == "continue-in":

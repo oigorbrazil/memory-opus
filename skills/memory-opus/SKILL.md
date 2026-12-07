@@ -32,12 +32,23 @@ obriga a rever). Grave com `--source`, `--evidence` e `--review-when`. Registre 
 sessão futura não descobriria pelo código ou pelo Git. Antes de agir com base numa decisão,
 compare `review_when` com o estado atual. Se a condição ocorreu ou a fonte foi contrariada,
 confira de novo e atualize `verified`, ou marque a nota como arquivada e aponte a substituta.
-Nunca invente datas ou evidências.
+Nunca invente datas ou evidências. `brain.py audit` lista decisões ativas sem verificação, com
+verificação há mais de 90 dias (`--stale-days`) ou com título quase igual ao de outra decisão
+(possível conflito). Com `--project`, considera só as que citam a pasta ou o repositório no
+título, arquivo, aliases, tags, área ou fonte.
+
+O perfil de trabalho fica em `memory/perfil.md`: preferências que valem em todos os projetos, como
+idioma, shell, testes e estilo. Edite-o só a pedido, com `brain.py profile set --text` ou `--file`,
+e confira com `profile show`. O início de sessão injeta até 800 caracteres. As regras do projeto e o
+pedido atual prevalecem. Para desligar, mude o `status` para `arquivado`.
 
 ## Conversas e Continuar em
 
 Leia [Memória de chats](references/conversas.md) para habilitar captura, buscar um chat, registrar
 um checkpoint ou importar um histórico. Preserve a configuração de captura existente.
+
+Para buscar conversas, use `find <termos>` (índice curto), depois `timeline --id ID` e só então
+`read --id ID`. Envolva em `<private>…</private>` o que não deve ser gravado.
 
 Para retomar com outra IA, encontre a sessão no mesmo projeto e rode
 `python scripts/chat_memory.py continue-in --id ID --to "Claude"`. O texto contém o marcador de

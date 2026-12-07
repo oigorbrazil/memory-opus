@@ -20,6 +20,9 @@ def rules_block(memory):
 O usuário autorizou registrar os pedidos e o andamento das conversas em `{memory.root.as_posix()}`.
 Use a skill memory-opus e o script `{script}` com `--brain "{memory.brain.as_posix()}"`.
 Os hooks UserPromptSubmit e Stop capturam pedidos e respostas nos clientes em que estiverem ativos.
+O hook SessionStart injeta o perfil de trabalho, as decisões a revisar e um índice curto das conversas
+recentes do projeto; abra detalhes só quando precisar. Edite o perfil só a pedido.
+Trechos entre <private> e </private> e credenciais reconhecidas são removidos antes da gravação.
 Se o hook informar um ID de memória, use esse ID e não duplique o pedido.
 Sem hook, registre o pedido atual com `request --agent <ia> --session <id-do-chat> --project <pasta>`
 e `--file <arquivo-utf8-do-pedido>`. Use o identificador real do chat quando disponível.
@@ -95,7 +98,8 @@ def install(memory, hooks=False, rules=False):
             if not backup.exists():
                 atomic_text(backup, previous)
             command = hook_command(memory, agent)
-            events = ("UserPromptSubmit", "Stop", "Interrupt") if agent == "codex" else ("UserPromptSubmit", "Stop", "StopFailure")
+            events = (("SessionStart", "UserPromptSubmit", "Stop", "Interrupt") if agent == "codex"
+                      else ("SessionStart", "UserPromptSubmit", "Stop", "StopFailure"))
             for event in events:
                 groups = config.setdefault("hooks", {}).setdefault(event, [])
                 if not isinstance(groups, list):
