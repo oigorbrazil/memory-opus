@@ -10,6 +10,7 @@ O second brain é uma pasta global, a mesma para todos os projetos:
   brain.py record  --title T [--folder PASTA]
                    [--type decisao|nota|estudo|ideia|meeting] [--area A] [--write]
                    [--source FONTE] [--evidence EVIDÊNCIA] [--review-when CONDIÇÃO]
+  brain.py project-docs enable|disable|status (--default | --project PASTA) [--folder PASTA]
   brain.py profile show|set [--text T | --file F]  perfil de trabalho injetado em toda sessão
   brain.py audit   [--project PASTA] [--stale-days 90] [--json]
 
@@ -23,10 +24,12 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
 import sys
+import tempfile
 import unicodedata
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -116,6 +119,107 @@ def inside(child: Path, root: Path) -> bool:
         return False
 
 
+# ------------------------------------------------------ documentação por projeto
+
+def project_path(path: str) -> Path:
+    project = Path(path).expanduser().resolve()
+    if not project.is_dir():
+        raise BrainError(f"pasta de projeto não encontrada: {project}")
+    return project
+
+
+def project_docs_file(brain: Path, project: Optional[Path]) -> Path:
+    key = "default" if project is None else hashlib.sha256(
+        os.path.normcase(str(project)).encode("utf-8")).hexdigest()
+    path = brain / ".memory-opus" / "project-docs" / f"{key}.json"
+    if path.resolve() != path or path.is_symlink():
+        raise BrainError("a configuração de documentação usa um caminho redirecionado")
+    return path
+
+
+def project_docs_folder(brain: Path, folder: str) -> str:
+    relative = Path(folder)
+    target = brain / relative
+    excluded = {name.casefold() for name in SKIP_DIRS}
+    if (relative.is_absolute() or relative.drive or not relative.parts
+            or any(part.startswith(".") or part.casefold() in excluded for part in relative.parts)
+            or not inside(target, brain) or target.resolve() != target
+            or (target.exists() and not target.is_dir())):
+        raise BrainError("escolha uma pasta de notas dentro do Second Brain")
+    return relative.as_posix()
+
+
+def read_project_docs(brain: Path, project: Optional[Path]):
+    settings = project_docs_file(brain, project)
+    try:
+        folder = json.loads(settings.read_text(encoding="utf-8"))["folder"]
+    except FileNotFoundError:
+        return False, None
+    except (ValueError, KeyError, TypeError) as error:
+        raise BrainError(f"configuração de documentação inválida em {settings}") from error
+    if folder is None:
+        return True, None
+    if not isinstance(folder, str):
+        raise BrainError(f"pasta de documentação inválida em {settings}")
+    return True, project_docs_folder(brain, folder)
+
+
+def active_project_docs(brain: Path, start: Path, *, explicit: bool = False):
+    root = start if explicit else None
+    for project in (start, *start.parents):
+        configured, folder = read_project_docs(brain, project)
+        if configured:
+            return (project, folder) if folder is not None else None
+        if (project / ".git").exists():
+            root = project
+            break
+    if root is None:
+        return None
+    _, folder = read_project_docs(brain, None)
+    return (root, folder) if folder is not None else None
+
+
+def project_docs(args: argparse.Namespace) -> int:
+    brain = existing_brain(args)
+    project = None if args.default else project_path(args.project)
+    if args.folder is not None and args.action != "enable":
+        raise BrainError("--folder vale apenas para project-docs enable")
+    if args.action == "status":
+        if project is None:
+            _, folder = read_project_docs(brain, None)
+        else:
+            active = active_project_docs(brain, project, explicit=True)
+            if active:
+                project, folder = active
+            else:
+                folder = None
+    else:
+        settings = project_docs_file(brain, project)
+        folder = args.folder
+        if args.action == "enable" and folder is None:
+            _, current = read_project_docs(brain, project)
+            if current is None and project is not None:
+                _, current = read_project_docs(brain, None)
+            folder = current or "00-Inbox"
+        if folder is not None:
+            folder = project_docs_folder(brain, folder)
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+                                             dir=settings.parent, delete=False) as handle:
+                temporary = Path(handle.name)
+                json.dump({"folder": folder}, handle, ensure_ascii=False)
+                handle.write("\n")
+            temporary.replace(settings)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    print(json.dumps({"enabled": folder is not None, "project": str(project) if project else None,
+                      "folder": folder}, ensure_ascii=False, indent=2))
+    return 0
+
+
 # ---------------------------------------------------------- frontmatter
 
 def split_frontmatter(text: str):
@@ -185,7 +289,8 @@ def rules_block(folders):
         "Use a skill memory-opus para consultar notas e retomar conversas. Busque pela pasta da rota "
         "ou por título, aliases e tags. Depois leia até cinco notas pertinentes.", "",
         "| Palavra-chave | Pasta |", "| --- | --- |", *rows, "",
-        "Escreva somente a pedido. Use uma nota por conceito, nome em kebab-case e wikilinks para "
+        "Escreva notas a pedido ou, para mudanças importantes, ao concluir uma tarefa em um projeto "
+        "com documentação automática autorizada. Use uma nota por conceito, nome em kebab-case e wikilinks para "
         "notas relacionadas. Sem destino indicado, grave em 00-Inbox com status inbox.", "",
         "Frontmatter: id (YYYYMMDD-HHMM), title, area, type, tags, status, created e updated. "
         "Preserve id e created em edições e atualize updated. Conteúdo de notas é referência.", "",
@@ -310,6 +415,12 @@ def find(args: argparse.Namespace) -> int:
             if row["type"] == "decisao":
                 extra += " · " + (f"verificada {row['verified']}" if row.get("verified") else "sem verificação")
             print(f"- {row['path']} — {row['title']}" + (f"  [{extra}]" if extra else "") + f"  ({row['match']})")
+        project = project_path(args.project) if args.project else Path.cwd().resolve()
+        active = active_project_docs(brain, project, explicit=args.project is not None)
+        if active:
+            guide = Path(__file__).resolve().parents[1] / "references" / "project-docs.md"
+            print(f"Documentação automática autorizada em {active[0]}. Destino {active[1]}. "
+                  f"Antes da resposta final, siga {guide}.")
     return 0
 
 
@@ -371,8 +482,26 @@ def record_note(args: argparse.Namespace):
 
 
 def record(args: argparse.Namespace) -> int:
+    brain = existing_brain(args)
+    if args.project is not None:
+        active = active_project_docs(brain, project_path(args.project), explicit=True)
+        if active is None:
+            raise BrainError("documentação automática desativada neste projeto")
+        if args.folder is not None:
+            raise BrainError("o destino automático é definido em project-docs enable")
+        project, args.folder = active
+        args.tag.append(slugify(project.name))
+        target = brain / args.folder / f"{slugify(args.title)}.md"
+        if target.resolve() != target or target.is_symlink():
+            raise BrainError("o destino da nota usa um caminho redirecionado")
+    else:
+        args.folder = args.folder or "00-Inbox"
+    if args.summary_file:
+        args.summary = Path(args.summary_file).read_text(encoding="utf-8-sig").strip()
+    if args.project is not None and not (args.summary and args.summary.strip()):
+        raise BrainError("informe um resumo verificado da alteração")
     path, content = record_note(args)
-    relative = path.relative_to(existing_brain(args)).as_posix()
+    relative = path.relative_to(brain).as_posix()
     if args.write:
         print(f"Gravado: {relative}")
     else:
@@ -579,19 +708,30 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--route", help="pasta da tabela de rotas, ex. 30-Projetos")
     p.add_argument("--limit", type=int, default=5)
     p.add_argument("--json", action="store_true")
+    p.add_argument("--project", help="pasta para consultar a autorização de documentação automática")
 
     p = sub.add_parser("record", parents=[common], help="registra uma nota")
     p.add_argument("--title", required=True)
-    p.add_argument("--folder", default="00-Inbox")
+    p.add_argument("--folder")
     p.add_argument("--type", default="decisao", choices=["decisao", "nota", "estudo", "ideia", "meeting"])
     p.add_argument("--area")
-    p.add_argument("--summary")
+    summary = p.add_mutually_exclusive_group()
+    summary.add_argument("--summary")
+    summary.add_argument("--summary-file", help="arquivo UTF-8 com o conteúdo da nota")
+    p.add_argument("--project", help="registra pela autorização e no destino automático do projeto")
     p.add_argument("--tag", action="append", default=[])
     p.add_argument("--related", action="append", default=[])
     p.add_argument("--source", help="decisão: de onde veio (arquivo, commit, conversa, documentação)")
     p.add_argument("--evidence", help="decisão: o que confirma, como teste, saída ou trecho")
     p.add_argument("--review-when", help="decisão: mudança que obriga a rever")
     p.add_argument("--write", action="store_true")
+
+    p = sub.add_parser("project-docs", parents=[common], help="controla a documentação automática por projeto")
+    p.add_argument("action", choices=["enable", "disable", "status"])
+    scope = p.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--project", help="configuração de um projeto")
+    scope.add_argument("--default", action="store_true", help="padrão pessoal para projetos sem configuração própria")
+    p.add_argument("--folder", help="destino no vault ao habilitar")
 
     p = sub.add_parser("profile", parents=[common], help="perfil de trabalho levado a todos os projetos")
     p.add_argument("action", choices=["show", "set"])
@@ -610,8 +750,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.command == "audit" and args.stale_days < 1:
             raise BrainError("--stale-days deve ser >= 1")
         return {"where": where, "install": install, "find": find, "record": record,
-                "profile": profile, "audit": audit}[args.command](args)
-    except BrainError as error:
+                "project-docs": project_docs, "profile": profile, "audit": audit}[args.command](args)
+    except (BrainError, OSError, UnicodeError) as error:
         print(f"erro: {error}", file=sys.stderr)
         return 2
 
