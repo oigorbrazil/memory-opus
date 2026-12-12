@@ -24,4 +24,4 @@ O caminho do vault é um único argumento, inclusive se contiver espaços.
 
 Confirme a conexão com `tools/list` e leia uma nota escolhida, como `HOME.md` num vault recém-criado.
 Para consultas comuns, filtre os candidatos antes da leitura. MCPVault atende notas Markdown.
-A captura, os vínculos e os checkpoints em SQLite pertencem aos scripts de [conversas](conversas.md).
+Para consultar mensagens e checkpoints salvos em SQLite, use o [arquivo de conversas](conversas.md).
