@@ -416,7 +416,11 @@ def find(args: argparse.Namespace) -> int:
                 extra += " · " + (f"verificada {row['verified']}" if row.get("verified") else "sem verificação")
             print(f"- {row['path']} — {row['title']}" + (f"  [{extra}]" if extra else "") + f"  ({row['match']})")
         project = project_path(args.project) if args.project else Path.cwd().resolve()
-        active = active_project_docs(brain, project, explicit=args.project is not None)
+        try:
+            active = active_project_docs(brain, project, explicit=args.project is not None)
+        except (BrainError, OSError) as error:
+            print(f"Aviso: não foi possível verificar a documentação automática. {error}", file=sys.stderr)
+            return 0
         if active:
             guide = Path(__file__).resolve().parents[1] / "references" / "project-docs.md"
             print(f"Documentação automática autorizada em {active[0]}. Destino {active[1]}. "
